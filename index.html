@@ -165,7 +165,7 @@
     </div>
     <div id="examList"></div>
     <p id="emptyMsg" class="muted">まだ模試がありません。「模試を取り込む」から問題PDFを追加してください。</p>
-    <p class="muted" style="font-size:11px;margin-top:24px">アプリ v26（マークシート）</p>
+    <p class="muted" style="font-size:11px;margin-top:24px">アプリ v27（マークシート）</p>
   </section>
 
   <!-- 取り込み -->
@@ -189,7 +189,7 @@
       <button class="btn" id="impCancel">キャンセル</button>
       <button class="btn solid" id="impStart">取り込む</button>
     </div>
-    <p class="muted">変換はすべてこの端末の中（ブラウザ内）で行われます。PDFが外部サーバーに送信されることはありません。初回は描画エンジンの取得で通信が発生します。</p>
+    <p class="muted">変換はこの端末の中で行われます。解答PDFが読み取れない場合だけ、解答ページの画像を Muse に送って読み取ります。初回は描画エンジンの取得で通信が発生します。</p>
   </section>
 </main>
 
@@ -457,6 +457,96 @@ async function parseAnswerBuf(buf){
 }
 
 /* ================================================================
+   橋渡し: 解答PDFに文字データがなく端末内で読めない時だけ、
+   解答ページの画像を Muse に送って読んでもらう
+   ================================================================ */
+var BRIDGE_SUBMIT_URL = "https://kyotei-bridge.netlify.app/.netlify/functions/bridge";
+var BRIDGE_RESULT_BASE = "https://912112053-cmyk.github.io/kyotei-source/bridge-results/";
+var BRIDGE_APP_TOKEN = "kt-74fdf6d90a703c30";
+
+function blobToBase64(blob){
+  return new Promise(function(res, rej){
+    var fr = new FileReader();
+    fr.onload = function(){
+      var s = String(fr.result || "");
+      res(s.slice(s.indexOf(",") + 1));
+    };
+    fr.onerror = function(){ rej(new Error("画像の変換に失敗しました")); };
+    fr.readAsDataURL(blob);
+  });
+}
+
+/* Muse が返した読み取り結果を、通常のパース結果と同じ形に直す */
+function bridgeResultToParsed(result){
+  var key = {}, points = {}, alt = {}, cond = {}, star = {}, pair = {};
+  var missingPoints = [];
+  var rows = (result && result.rows) || [];
+  rows.forEach(function(r){
+    var no = parseInt(r.no, 10);
+    if(!(no >= 1)) return;
+    if(r.cond){
+      var map = {};
+      Object.keys(r.cond.map || {}).forEach(function(k){ map[k] = parseInt(r.cond.map[k], 10); });
+      cond[no] = { on: parseInt(r.cond.on, 10), map: map };
+      key[no] = 0;
+    } else if(r.correct != null){
+      key[no] = parseInt(r.correct, 10);
+    } else {
+      key[no] = 0;
+      star[no] = true;
+    }
+    if(r.star && !r.cond) star[no] = true;
+    if(r.points != null) points[no] = parseInt(r.points, 10);
+    else missingPoints.push(no);
+    if(r.alt) alt[no] = r.alt.map(function(v){ return parseInt(v, 10); });
+    if(r.pairWith) pair[no] = parseInt(r.pairWith, 10);
+  });
+  var sections = null;
+  if(result && Array.isArray(result.sections) && result.sections.length >= 2){
+    sections = result.sections.map(function(s){
+      return { label: String(s.label || ""), from: parseInt(s.from, 10), to: parseInt(s.to, 10) };
+    }).filter(function(s){ return s.from >= 1 && s.to >= s.from; });
+    if(sections.length < 2) sections = null;
+  }
+  return { key: key, points: points, sections: sections, alt: alt, cond: cond,
+           star: star, pair: pair, gaps: [], missingPoints: missingPoints };
+}
+
+async function bridgeReadAnswer(aBuf){
+  setProgress("Museに読み取りを依頼中…", "");
+  var r = await renderAllPages(aBuf, function(p, total){
+    setProgress("Museに読み取りを依頼中…", "解答ページ " + p + " / " + total);
+  });
+  var blobs = r.blobs.slice(0, 4);
+  var images = [];
+  for(var i = 0; i < blobs.length; i++) images.push(await blobToBase64(blobs[i]));
+  var resp = await fetch(BRIDGE_SUBMIT_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token: BRIDGE_APP_TOKEN, images: images })
+  });
+  if(!resp.ok) throw new Error("bridge submit " + resp.status);
+  var sub = await resp.json();
+  if(!sub.id) throw new Error("bridge submit no id");
+  var url = BRIDGE_RESULT_BASE + sub.id + ".json";
+  var started = Date.now();
+  var LIMIT = 6 * 60 * 1000;
+  while(Date.now() - started < LIMIT){
+    await new Promise(function(res){ setTimeout(res, 8000); });
+    var sec = Math.floor((Date.now() - started) / 1000);
+    setProgress("Museが解答を読み取り中…", "経過 " + sec + "秒");
+    var rr = null;
+    try { rr = await fetch(url + "?t=" + Date.now(), { cache: "no-store" }); } catch(e){ rr = null; }
+    if(rr && rr.ok){
+      var result = await rr.json();
+      if(result && result.error) throw new Error("bridge: " + result.error);
+      return bridgeResultToParsed(result);
+    }
+  }
+  throw new Error("bridge timeout");
+}
+
+/* ================================================================
    変換： 解答キー抽出 + 全ページ画像化（数秒で終わる）
    ================================================================ */
 async function convertExam(opts){
@@ -471,6 +561,23 @@ async function convertExam(opts){
     altKeys = parsed.alt || {}; condKeys = parsed.cond || {}; starKeys = parsed.star || {};
     pairKeys = parsed.pair || {};
     keyGaps = parsed.gaps || []; keyMissingPoints = parsed.missingPoints || [];
+    /* 端末内で読めなかったら、Muse に読み取りを頼む（橋渡し） */
+    var keyNums = Object.keys(answerKey).map(function(k){ return parseInt(k, 10); });
+    var maxNo = keyNums.length ? Math.max.apply(null, keyNums) : 0;
+    var coverage = maxNo ? keyNums.length / maxNo : 0;
+    if(keyNums.length < 3 || coverage < 0.9){
+      try {
+        var bridged = await bridgeReadAnswer(opts.aBuf);
+        var bCount = Object.keys(bridged.key).length;
+        if(bCount >= keyNums.length && bCount >= 3){
+          answerKey = bridged.key; points = bridged.points;
+          parsedSections = bridged.sections || null;
+          altKeys = bridged.alt || {}; condKeys = bridged.cond || {};
+          starKeys = bridged.star || {}; pairKeys = bridged.pair || {};
+          keyGaps = []; keyMissingPoints = bridged.missingPoints || [];
+        }
+      } catch(e){ /* 読めなかったら従来の結果のまま進む */ }
+    }
   }
   var r = await renderAllPages(opts.qBuf, function(p, total){
     setProgress("ページを描画中…", "ページ " + p + " / " + total);
