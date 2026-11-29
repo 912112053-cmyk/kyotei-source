@@ -165,7 +165,7 @@
     </div>
     <div id="examList"></div>
     <p id="emptyMsg" class="muted">まだ模試がありません。「模試を取り込む」から問題PDFを追加してください。</p>
-    <p class="muted" style="font-size:11px;margin-top:24px">アプリ v21（マークシート）</p>
+    <p class="muted" style="font-size:11px;margin-top:24px">アプリ v22（マークシート）</p>
   </section>
 
   <!-- 取り込み -->
@@ -461,11 +461,13 @@ async function parseAnswerBuf(buf){
    ================================================================ */
 async function convertExam(opts){
   var answerKey = {}, points = {}, parsedSections = null;
+  var altKeys = {}, condKeys = {}, starKeys = {};
   if(opts.aBuf){
     setProgress("解答PDFを解析中…", "");
     var parsed = await parseAnswerBuf(opts.aBuf);
     answerKey = parsed.key; points = parsed.points;
     parsedSections = parsed.sections || null;
+    altKeys = parsed.alt || {}; condKeys = parsed.cond || {}; starKeys = parsed.star || {};
   }
   var r = await renderAllPages(opts.qBuf, function(p, total){
     setProgress("ページを描画中…", "ページ " + p + " / " + total);
@@ -474,6 +476,7 @@ async function convertExam(opts){
   return {
     pageImages: r.blobs, pageCount: r.pageCount, renderEngine: r.renderEngine,
     answerKey: answerKey, points: points, sections: parsedSections,
+    altKeys: altKeys, condKeys: condKeys, starKeys: starKeys,
     questionCount: keyCount > 0 ? keyCount : DEFAULT_ROWS
   };
 }
@@ -551,22 +554,32 @@ async function renderLibrary(){
   });
 }
 
-/* 旧レコード（大問情報なし）: 保存済みの解答PDFから大問の範囲だけを取り直す */
-async function ensureSections(exam){
-  if(exam.sections !== undefined || !exam.answerPDF) return;
+/* 解く前に、保存済みの解答PDFから正解データを必ず取り直す。
+   パーサ改善前に取り込んだレコード (問数が欠けている等) もこれで直る。
+   新しい解析の方が問数が少ない場合は、保存済みを壊さないよう据え置く。 */
+async function ensureAnswerData(exam){
+  if(!exam.answerPDF) return;
   try{
     var parsed = await parseAnswerBuf(exam.answerPDF);
-    exam.sections = parsed.sections || null;
-    await idbPut(exam);
-  }catch(e){
-    exam.sections = null;
-  }
+    var newCount = Object.keys(parsed.key || {}).length;
+    var oldCount = Object.keys(exam.answerKey || {}).length;
+    if(newCount > 0 && newCount >= oldCount){
+      exam.answerKey = parsed.key;
+      exam.points = parsed.points;
+      exam.sections = parsed.sections || null;
+      exam.altKeys = parsed.alt || {};
+      exam.condKeys = parsed.cond || {};
+      exam.starKeys = parsed.star || {};
+      exam.questionCount = newCount;
+      await idbPut(exam);
+    }
+  }catch(e){ /* 解析に失敗したら保存済みのデータで続行 */ }
 }
 
 async function onExamAction(action, exam, btnEl){
   if(action === "solve"){
     if(await ensurePageImages(exam)){
-      await ensureSections(exam);
+      await ensureAnswerData(exam);
       openSolve(exam);
     }
   } else if(action === "del"){
@@ -595,6 +608,9 @@ async function onExamAction(action, exam, btnEl){
       exam.answerKey = r.answerKey;
       exam.points = r.points;
       exam.sections = r.sections;
+      exam.altKeys = r.altKeys;
+      exam.condKeys = r.condKeys;
+      exam.starKeys = r.starKeys;
       exam.questionCount = r.questionCount;
       delete exam.generatedHTML;
       delete exam.lineCount;
@@ -932,6 +948,40 @@ function pointsOf(n){
   var p = solveExam && solveExam.points ? solveExam.points[n] : null;
   return p != null ? p : 1;
 }
+/* その問で「正解になるマーク」の一覧。連動問題 (cond) は依存先のマークで
+   決まる。読めなかった行 (star) は null を返し、isCorrect 側で寛容に扱う。 */
+function correctValues(n){
+  var exam = solveExam;
+  if(!exam) return null;
+  if(exam.starKeys && exam.starKeys[n]) return null;
+  if(exam.condKeys && exam.condKeys[n]){
+    var c = exam.condKeys[n];
+    var dep = solveMarks[c.on];
+    return dep != null && c.map[dep] != null ? [c.map[dep]] : [];
+  }
+  var key = exam.answerKey || {};
+  if(key[n] == null) return null;
+  var vals = [key[n]];
+  var alt = exam.altKeys && exam.altKeys[n];
+  if(alt) alt.forEach(function(v){ if(vals.indexOf(v) < 0) vals.push(v); });
+  return vals;
+}
+function isCorrect(n){
+  if(!solveMarks[n]) return false;
+  if(solveExam.starKeys && solveExam.starKeys[n]) return true;
+  var vals = correctValues(n);
+  return vals != null && vals.indexOf(solveMarks[n]) >= 0;
+}
+/* 出力・表示用の正解文字列（複数正解は「2又は4」、連動・不明は「＊」） */
+function keyDisplay(n){
+  var exam = solveExam;
+  if(!exam) return "";
+  if(exam.condKeys && exam.condKeys[n]) return "＊";
+  if(exam.starKeys && exam.starKeys[n]) return "＊";
+  var alt = exam.altKeys && exam.altKeys[n];
+  if(alt && alt.length) return alt.join("又は");
+  return String((exam.answerKey || {})[n]);
+}
 function markedCount(){
   var c = 0;
   for(var n = 1; n <= solveExam.questionCount; n++) if(solveMarks[n]) c++;
@@ -1078,7 +1128,7 @@ function gradeSheet(){
   for(var n = 1; n <= solveExam.questionCount; n++){
     if(key[n] == null) continue;
     max += pointsOf(n);
-    if(solveMarks[n] === key[n]) total += pointsOf(n);
+    if(isCorrect(n)) total += pointsOf(n);
   }
   for(var q = 1; q <= solveExam.questionCount; q++){
     var res = document.querySelector('[data-res="' + q + '"]');
@@ -1090,12 +1140,14 @@ function gradeSheet(){
     });
     if(key[q] == null) continue;
     if(!solveMarks[q]){ res.textContent = "－"; res.classList.add("blank"); }
-    else if(solveMarks[q] === key[q]){ res.textContent = "○"; res.classList.add("ok"); }
+    else if(isCorrect(q)){ res.textContent = "○"; res.classList.add("ok"); }
     else {
       res.textContent = "×"; res.classList.add("ng");
-      var correctBtn = document.querySelector(
-        '.bubble[data-n="' + q + '"][data-v="' + key[q] + '"]');
-      if(correctBtn) correctBtn.classList.add("correct-hint");
+      (correctValues(q) || []).forEach(function(v){
+        var correctBtn = document.querySelector(
+          '.bubble[data-n="' + q + '"][data-v="' + v + '"]');
+        if(correctBtn) correctBtn.classList.add("correct-hint");
+      });
     }
   }
   sheetGraded = true;
@@ -1109,7 +1161,7 @@ function gradeSheet(){
       for(var n = s.from; n <= s.to; n++){
         if(key[n] == null) continue;
         mx += pointsOf(n);
-        if(solveMarks[n] === key[n]) g += pointsOf(n);
+        if(isCorrect(n)) g += pointsOf(n);
       }
       var el = document.querySelector('[data-secprog="' + i + '"]');
       if(el) el.textContent = g + "/" + mx + "点";
@@ -1138,7 +1190,7 @@ function buildExportText(){
     for(var n = 1; n <= exam.questionCount; n++){
       if(key[n] == null) continue;
       max += pointsOf(n);
-      if(solveMarks[n] === key[n]) total += pointsOf(n);
+      if(isCorrect(n)) total += pointsOf(n);
     }
     head = "得点 " + total + " / " + max + "点";
   } else head = "未採点";
@@ -1150,9 +1202,9 @@ function buildExportText(){
     var mine = solveMarks[q] ? String(solveMarks[q]) : "未回答";
     if(!solveMarks[q]) unans.push(q);
     if(hasKey() && key[q] != null){
-      var mark = !solveMarks[q] ? "-" : (solveMarks[q] === key[q] ? "○" : "×");
-      if(solveMarks[q] && solveMarks[q] !== key[q]) wrong.push(q);
-      lines.push("問" + q + ": 自分の解答 " + mine + " / 正解 " + key[q]
+      var mark = !solveMarks[q] ? "-" : (isCorrect(q) ? "○" : "×");
+      if(solveMarks[q] && !isCorrect(q)) wrong.push(q);
+      lines.push("問" + q + ": 自分の解答 " + mine + " / 正解 " + keyDisplay(q)
         + " / " + mark + " / " + pointsOf(q) + "点");
     } else {
       lines.push("問" + q + ": 自分の解答 " + mine);
@@ -1279,6 +1331,7 @@ $("impStart").addEventListener("click", async function(){
       questionCount: r.questionCount,
       pageImages: r.pageImages, pageCount: r.pageCount, renderEngine: r.renderEngine,
       answerKey: r.answerKey, points: r.points, sections: r.sections,
+      altKeys: r.altKeys, condKeys: r.condKeys, starKeys: r.starKeys,
       questionPDF: qBuf, answerPDF: aBuf
     };
     setProgress("保存中…", "");
