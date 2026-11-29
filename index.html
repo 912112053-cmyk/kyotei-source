@@ -165,7 +165,7 @@
     </div>
     <div id="examList"></div>
     <p id="emptyMsg" class="muted">まだ模試がありません。「模試を取り込む」から問題PDFを追加してください。</p>
-    <p class="muted" style="font-size:11px;margin-top:24px">アプリ v25（マークシート）</p>
+    <p class="muted" style="font-size:11px;margin-top:24px">アプリ v26（マークシート）</p>
   </section>
 
   <!-- 取り込み -->
@@ -664,7 +664,7 @@ function saveSolveState(){
   if(!solveExam) return;
   try{
     localStorage.setItem(marksKey(solveExam.id),
-      JSON.stringify({ m: solveMarks, e: solveElapsed, f: solveFinished ? 1 : 0 }));
+      JSON.stringify({ m: solveMarks, e: solveElapsed, f: solveFinished ? 1 : 0, s: sheetSecIdx }));
   }catch(e){}
 }
 function loadSolveState(examId){
@@ -673,6 +673,7 @@ function loadSolveState(examId){
   solveMarks = (s && s.m) || {};
   solveElapsed = (s && s.e) || 0;
   solveFinished = !!(s && s.f);
+  sheetSecIdx = (s && typeof s.s === "number") ? s.s : 0;
 }
 function inkKey(examId){ return "kyotei-ink-" + examId; }
 function saveInk(){
@@ -735,13 +736,13 @@ function openSolve(exam){
   inkTool = null;
   inkDrawing = null;
   solveWasCounting = false;
-  solveZoomIdx = ZOOM_DEFAULT_IDX;
-  $("pagesInner").style.width = "100%";
+  solveZoomIdx = savedZoomIdx();
+  $("pagesInner").style.width = ZOOMS[solveZoomIdx] + "%";
   $("pagesInner").classList.remove("ink-on");
   $("btnPen").classList.remove("tool-on");
   $("btnEraser").classList.remove("tool-on");
   $("btnInkClear").hidden = true;
-  $("zoomPct").textContent = "100%";
+  $("zoomPct").textContent = ZOOMS[solveZoomIdx] + "%";
   $("solveTitle").textContent = exam.title;
   drawSolveTimer();
   /* ページ画像を並べる。各ページは img + 手書き用 canvas のラッパー。
@@ -815,7 +816,14 @@ function applyZoom(){
   var z = ZOOMS[solveZoomIdx];
   $("pagesInner").style.width = z + "%";
   $("zoomPct").textContent = z + "%";
+  try{ localStorage.setItem("kyotei-zoom-idx", String(solveZoomIdx)); }catch(e){}
   solvePages.forEach(syncInkCanvas);
+}
+function savedZoomIdx(){
+  var v = NaN;
+  try{ v = parseInt(localStorage.getItem("kyotei-zoom-idx"), 10); }catch(e){}
+  if(isNaN(v) || v < 0 || v >= ZOOMS.length) return ZOOM_DEFAULT_IDX;
+  return v;
 }
 $("btnZoomOut").addEventListener("click", function(){
   if(solveZoomIdx > 0){ solveZoomIdx--; applyZoom(); }
@@ -1022,6 +1030,7 @@ function showSection(i){
     b.classList.toggle("on", bi === i);
   });
   $("sheetOverlay").scrollTop = 0;
+  saveSolveState();
 }
 
 function buildSheet(){
@@ -1071,7 +1080,7 @@ function buildSheet(){
       nav.appendChild(b);
       wrap.appendChild(makeBlock(s.from, s.to, i));
     });
-    showSection(0);
+    showSection(Math.min(sheetSecIdx, secs.length - 1));
   } else {
     nav.hidden = true;
     var start = 1;
