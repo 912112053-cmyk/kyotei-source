@@ -1,20 +1,26 @@
 /* ================================================================
    共テ (Kyotei web) — 解答表パース専用モジュール (v11〜)
    ブラウザでは window.KyoteiConvert、Node では module.exports として使う。
-   v11 で OCR 読み取り・構造化・解ける版HTML生成は廃止し、このファイルは
-   解答PDFの正解・配点パース（幾何パース + 従来スキャン）だけを受け持つ。
-   pdf.js 本体には依存せず、その「出力オブジェクト」を受け取って処理する。
+   解答PDFの正解・配点パースだけを受け持つ (OCR は使わない)。
 
-   v22: 幾何パースを「列固定」方式に書き換え。
-   - 旧方式は「1行に数字4つが揃った行」だけを拾っていたため、正解欄が
-     「2又は4」(複数正解) の行や、正解欄が「＊」(注・連動問題) の行が
-     丸ごと落ちて、34問が30問になる等の欠落が起きた (R6世界史Bで再現)。
-   - 新方式は、ページ半分ごとに数字の x 位置を列として検出し、
-     解答番号の列を軸に、正解列・配点列から同じ行の高さのセルを拾う。
-     正解が無い行も、解答番号があれば行として登録する (＊扱い)。
-   - 「X又はY」は alt (どちらも正解)、「＊」は脚注
-     「解答番号Nでaを解答した場合はbを，cを解答した場合はdを正解」
-     を解析できれば cond (連動)、できなければ star (寛容採点) とする。
+   v23: 根本から作り直し。特定レイアウトへの当てはめをやめ、
+   「表として読む」方式にした。
+
+   主方式 (table): 見出し語 (解答番号 / 正解 or 解答 / 配点) を探して
+   列の意味を決め、解答番号の列を行の軸にしてセル単位で読む。
+   セルの中身は結合テキストから解釈するので、数字が分かれていても、
+   行の高さがずれていても、「2又は4」「＊」でも読める。
+   配点セルが2行にまたがる (一括配点) は、配点の数字が自分の行の
+   基準線から大きくずれて隣の行に寄っていることで検出する。
+
+   副方式 (columns): v22 の列クラスタ方式。見出しが見つからない
+   PDF 用の保険。
+
+   検証: どちらの結果も「番号が 1 から連続しているか」「配点が
+   全問そろっているか」「(N点満点) の宣言と配点合計が一致するか」
+   で採点し、良い方を採用する。従来スキャンは最終手段。
+   検証で不足が残れば missingPoints / gaps として返し、
+   アプリ側が利用者へ知らせる (黙って壊れたシートにしない)。
    ================================================================ */
 (function (global) {
 "use strict";
@@ -32,23 +38,25 @@ function countJapanese(text){
   var m = String(text).match(/[぀-ゟ゠-ヿ一-鿿]/g);
   return m ? m.length : 0;
 }
+function cellCenterX(it){ return it.x + (it.w || 0) / 2; }
+function cleanText(s){
+  return normalizeDigits(String(s || "").replace(/^\s+|\s+$/g, ""));
+}
 
 /* ================================================================
-   解答表パース
+   従来スキャン (最終手段)
    ================================================================ */
 function tokenize(s){
   return normalizeDigits(s).split(/[^0-9]+/).filter(function(x){ return x.length; })
     .map(function(x){ return parseInt(x, 10); }).filter(function(x){ return !isNaN(x); });
 }
-
-/* 従来方式: 数字トークン列の逐次スキャン（幾何パースのフォールバック） */
 function scanAnswerTokens(tokens){
   var key = {}, points = {};
   var expected = 1, i = 0;
   while(i < tokens.length){
     if(tokens[i] === expected){
       var j = i + 1;
-      if(j < tokens.length && tokens[j] === expected) j += 1; /* 設問番号=解答番号の重複をスキップ */
+      if(j < tokens.length && tokens[j] === expected) j += 1;
       if(j < tokens.length && tokens[j] >= 1 && tokens[j] <= 9){
         key[expected] = tokens[j];
         if(j + 1 < tokens.length && tokens[j + 1] >= 1 && tokens[j + 1] <= 20){
@@ -64,8 +72,6 @@ function scanAnswerTokens(tokens){
     i += 1;
   }
   if(Object.keys(key).length >= 3) return { key: key, points: points };
-
-  /* フォールバック: (設問番号, 解答番号, 正解, 配点) の4連続トークン */
   var pKey = {}, pPoints = {};
   for(var k = 0; k + 3 < tokens.length; k++){
     var sq = tokens[k], an = tokens[k+1], cor = tokens[k+2], pts = tokens[k+3];
@@ -78,7 +84,9 @@ function scanAnswerTokens(tokens){
     ? { key: pKey, points: pPoints } : { key: key, points: points };
 }
 
-/* pdf.js の textContent から座標つき items を取り出す（ブラウザ/Node 共通） */
+/* ================================================================
+   pdf.js からの items 抽出
+   ================================================================ */
 function textItemsFromTextContent(tc){
   var items = [];
   (tc.items || []).forEach(function(it){
@@ -89,8 +97,6 @@ function textItemsFromTextContent(tc){
   });
   return items;
 }
-
-/* pdf.js の doc から全ページの {width, height, items} を取り出す */
 async function extractPdfPages(pdfjs, data){
   var doc = await pdfjs.getDocument({ data: data }).promise;
   var pages = [];
@@ -104,8 +110,6 @@ async function extractPdfPages(pdfjs, data){
   } finally { doc.destroy(); }
   return pages;
 }
-
-/* ページ群 → 結合テキスト（従来スキャン用。items を stream 順に空白で連結） */
 function answerJoinedText(pages){
   return pages.map(function(pg){
     return pg.items.map(function(it){ return it.str; }).join(" ");
@@ -113,32 +117,23 @@ function answerJoinedText(pages){
 }
 
 /* ================================================================
-   解答表の幾何パース（本命・列固定方式）
-   レイアウト前提: ページを左右2ブロックに分割。各ブロックの列は
-   設問番号 | 解答番号 | 正解 | 配点 (古い形式では間に選択肢列が
-   あるが、数字でないので列検出からは自然に外れる)。
-   手順 (ブロックごと):
-     1. セル候補を集める: 純数字 / 「X又はY」 / 「＊」。
-     2. 数字セルの中心 x をクラスタリングして列を作る。
-     3. 解答番号列 = 異なり値が最も多い列 (設問列は値が繰り返し、
-        正解列は 1〜9、配点列は 2〜4 程度しかないため区別できる)。
-     4. 解答番号列の各セルを行の軸にし、正解列・配点列から
-        高さの近いセルを拾う。正解セルが無い行は ＊ を探し、
-        無ければ行だけ登録して ＊ 扱い (行を落とさない)。
-   大問の範囲は従来どおり、小計 (NN) と配点累積の一致で決める。
+   共通: 大問見出しと小計、満点宣言
    ================================================================ */
-function parseAnswerKeyGeometric(pages){
-  var key = {}, points = {}, alt = {}, star = {}, secTotals = {};
+function collectHeads(pages){
+  var secTotals = {}, statedTotal = null;
   pages.forEach(function(pg){
     var mid = pg.width / 2;
-    /* 大問の見出し（第N問）と、その真下に置かれた小計（NN） */
     var heads = [], subs = [];
     pg.items.forEach(function(it){
-      var t = normalizeDigits(String(it.str || "").replace(/^\s+|\s+$/g, ""));
+      var t = cleanText(it.str);
       var m = t.match(/^第([0-9]+)問$/);
       if(m) heads.push({ no: parseInt(m[1], 10), x: it.x, y: it.y });
       var s = t.match(/^[（(]([0-9]+)[）)]$/);
       if(s) subs.push({ v: parseInt(s[1], 10), x: it.x, y: it.y });
+      if(statedTotal == null){
+        var tm = normalizeDigits(String(it.str || "")).match(/([0-9]+)点満点/);
+        if(tm) statedTotal = parseInt(tm[1], 10);
+      }
     });
     heads.forEach(function(hd){
       if(secTotals[hd.no] != null) return;
@@ -151,18 +146,330 @@ function parseAnswerKeyGeometric(pages){
       });
       if(best) secTotals[hd.no] = best.v;
     });
+  });
+  return { secTotals: secTotals, statedTotal: statedTotal };
+}
 
-    /* 「X 又は Y」が別々の item に分かれている場合 (R7 旧世界史B 型) は
-       1つの alt セルに合成し、元の数字 item は消費済みにする */
+/* 大問の範囲: 小計と配点累積の一致で区切る (全問そろった時だけ採用) */
+function computeSections(key, points, secTotals){
+  var secNos = Object.keys(secTotals).map(function(k){ return parseInt(k, 10); })
+    .sort(function(a, b){ return a - b; });
+  var totalCount = Object.keys(key).length;
+  if(secNos.length < 2 || totalCount < 3) return null;
+  var groups = [], n = 1, okSec = true;
+  for(var si = 0; si < secNos.length && okSec; si++){
+    var from = n, sum = 0, target = secTotals[secNos[si]];
+    while(n <= totalCount && sum < target){
+      if(points[n] == null){ okSec = false; break; }
+      sum += points[n]; n += 1;
+    }
+    if(sum !== target || n - 1 < from) okSec = false;
+    else groups.push({ label: "第" + secNos[si] + "問", from: from, to: n - 1 });
+  }
+  return (okSec && n === totalCount + 1) ? groups : null;
+}
+
+/* ＊ の脚注 (連動問題) を全文から拾い、＊ の行へ割り当てる。
+   依存先そのものには割り当てず、依存先の直後の ＊ を優先する。 */
+function attachCond(pages, star){
+  var cond = {};
+  var starNos = Object.keys(star).map(function(k){ return parseInt(k, 10); })
+    .sort(function(a, b){ return a - b; });
+  if(!starNos.length) return { cond: cond, star: star };
+  var flat = normalizeDigits(pages.map(function(pg){
+    return pg.items.map(function(it){ return it.str; }).join("");
+  }).join("")).replace(/[\s　]+/g, "");
+  var re = /解答番号([0-9]+)で([0-9]+)を解答した場合は([0-9]+)を，([0-9]+)を解答した場合は([0-9]+)を正解/g;
+  var matches = [], mm;
+  while((mm = re.exec(flat)) !== null){
+    var map = {};
+    map[parseInt(mm[2], 10)] = parseInt(mm[3], 10);
+    map[parseInt(mm[4], 10)] = parseInt(mm[5], 10);
+    matches.push({ on: parseInt(mm[1], 10), map: map });
+  }
+  var usedMatch = {};
+  starNos.forEach(function(n){
+    var pick = -1;
+    for(var i = 0; i < matches.length; i++){
+      if(usedMatch[i] || matches[i].on === n) continue;
+      if(matches[i].on === n - 1){ pick = i; break; }
+      if(pick < 0) pick = i;
+    }
+    if(pick >= 0){
+      usedMatch[pick] = true;
+      cond[n] = matches[pick];
+      delete star[n];
+    }
+  });
+  return { cond: cond, star: star };
+}
+
+/* 結果の検証情報: 番号の抜けと、配点が読めなかった問 */
+function qualityOf(key, points, pair){
+  var ks = Object.keys(key).map(function(k){ return parseInt(k, 10); });
+  var maxNo = ks.length ? Math.max.apply(null, ks) : 0;
+  var gaps = [], missingPoints = [];
+  for(var n = 1; n <= maxNo; n++){
+    if(key[n] == null) gaps.push(n);
+    else if(points[n] == null && !(pair && pair[n] != null)) missingPoints.push(n);
+  }
+  return { maxNo: maxNo, gaps: gaps, missingPoints: missingPoints };
+}
+function keyCoverage(parsed){
+  var ks = Object.keys(parsed.key).map(function(k){ return parseInt(k, 10); });
+  if(!ks.length) return 0;
+  var max = Math.max.apply(null, ks);
+  return ks.length / max;
+}
+function scoreParse(parsed, statedTotal){
+  var q = qualityOf(parsed.key, parsed.points, parsed.pair);
+  var sum = 0;
+  Object.keys(parsed.points).forEach(function(k){ sum += parsed.points[k] || 0; });
+  var s = keyCoverage(parsed) * 100 - q.gaps.length * 5 - q.missingPoints.length * 2;
+  if(statedTotal != null && sum === statedTotal) s += 10;
+  if(parsed.sections) s += 5;
+  return s;
+}
+function finishParse(raw, method, secTotals){
+  raw.method = method;
+  raw.count = Object.keys(raw.key).length;
+  raw.sections = computeSections(raw.key, raw.points, secTotals);
+  var q = qualityOf(raw.key, raw.points, raw.pair);
+  raw.gaps = q.gaps;
+  raw.missingPoints = q.missingPoints;
+  return raw;
+}
+
+/* ================================================================
+   主方式: 見出し基準の表読み取り
+   ================================================================ */
+/* items を行 (y 近接) にまとめ、各行について空白を除いた文字列と
+   文字ごとの中心 x を返す (見出し語の位置特定用) */
+function buildLines(items){
+  var sorted = items.slice().sort(function(a, b){ return (b.y - a.y) || (a.x - b.x); });
+  var lines = [];
+  sorted.forEach(function(it){
+    var line = lines[lines.length - 1];
+    if(line && Math.abs(line.y - it.y) <= 3) line.items.push(it);
+    else lines.push({ y: it.y, items: [it] });
+  });
+  lines.forEach(function(line){
+    line.items.sort(function(a, b){ return a.x - b.x; });
+    var chars = [];
+    line.items.forEach(function(it){
+      var raw = String(it.str || "");
+      var norm = normalizeDigits(raw);
+      var len = Math.max(1, raw.length);
+      for(var i = 0; i < norm.length; i++){
+        var ch = norm[i];
+        if(ch === " " || ch === "　") continue;
+        chars.push({ ch: ch, cx: it.x + (it.w || 0) * (i + 0.5) / len });
+      }
+    });
+    line.text = chars.map(function(c){ return c.ch; }).join("");
+    line.chars = chars;
+  });
+  return lines;
+}
+function spanCenter(line, start, len){
+  var a = line.chars[start], b = line.chars[start + len - 1];
+  if(!a || !b) return null;
+  return (a.cx + b.cx) / 2;
+}
+/* 見出し行から表ブロック (列の中心 x 群) を検出する */
+function detectBlocks(pg){
+  var blocks = [];
+  buildLines(pg.items).forEach(function(line){
+    var idx = 0;
+    while(true){
+      var p = line.text.indexOf("解答番号", idx);
+      if(p < 0) break;
+      var ansCx = spanCenter(line, p, 4);
+      var corCx = null, ptsCx = null;
+      var restBase = p + 4;
+      var pc = line.text.indexOf("正解", restBase);
+      if(pc < 0) pc = line.text.indexOf("解答", restBase);
+      if(pc >= 0){
+        corCx = spanCenter(line, pc, 2);
+        var pp = line.text.indexOf("配点", pc + 2);
+        if(pp >= 0) ptsCx = spanCenter(line, pp, 2);
+      }
+      if(ansCx != null && corCx != null){
+        blocks.push({ ansCx: ansCx, corCx: corCx, ptsCx: ptsCx, headerY: line.y });
+      }
+      idx = p + 4;
+    }
+  });
+  return blocks;
+}
+
+var COL_WIN = 22; /* 列の中心からセルとみなす横幅 (±pt) */
+
+function parseAnswerKeyTable(pages){
+  var key = {}, points = {}, alt = {}, star = {}, pair = {};
+  pages.forEach(function(pg){
+    /* 脚注などの小さい数字を混ぜないための高さ基準 (ページ内の数字の中央値) */
+    var digitHs = [];
+    pg.items.forEach(function(it){
+      if(/^[0-9]+$/.test(cleanText(it.str))) digitHs.push(it.h || 10);
+    });
+    digitHs.sort(function(a, b){ return a - b; });
+    var medDigitH = digitHs.length ? digitHs[Math.floor(digitHs.length / 2)] : 10;
+    function hOk(it){ return (it.h || 10) >= 0.85 * medDigitH; }
+    /* 列の中心は見出し位置で当たりを付け、実際の数字の集まりで補正する
+       (見出し語が列より幅広く、中心がずれる形式があるため) */
+    function refineCx(headerCx, headerY){
+      var cands = [];
+      pg.items.forEach(function(it){
+        if(it.y >= headerY - 4 || !hOk(it)) return;
+        if(!/^[0-9]+$/.test(cleanText(it.str))) return;
+        var cx = cellCenterX(it);
+        if(Math.abs(cx - headerCx) <= 45) cands.push({ cx: cx, v: parseInt(cleanText(it.str), 10) });
+      });
+      if(!cands.length) return headerCx;
+      cands.sort(function(a, b){ return a.cx - b.cx; });
+      var clusters = [];
+      cands.forEach(function(c){
+        var cl = clusters[clusters.length - 1];
+        if(cl && c.cx - cl.maxCx <= 13){ cl.items.push(c); cl.maxCx = c.cx; }
+        else clusters.push({ items: [c], maxCx: c.cx });
+      });
+      /* 見出し中心に最も近いクラスタを採る (距離は 15pt 単位で丸め、
+         同程度なら異なり値が多い方)。配点列 (異なり値が少ない) を
+         正解列と取り違えないための順序。 */
+      var best = null, bestRank = null;
+      clusters.forEach(function(cl){
+        var seen = {}, sum = 0;
+        cl.items.forEach(function(c){ seen[c.v] = true; sum += c.cx; });
+        var mean = sum / cl.items.length;
+        var rank = [Math.round(Math.abs(mean - headerCx) / 15),
+                    -Object.keys(seen).length, -cl.items.length];
+        if(!bestRank || rank[0] < bestRank[0] ||
+           (rank[0] === bestRank[0] && (rank[1] < bestRank[1] ||
+            (rank[1] === bestRank[1] && rank[2] < bestRank[2])))){
+          best = mean; bestRank = rank;
+        }
+      });
+      return best != null ? best : headerCx;
+    }
+    detectBlocks(pg).forEach(function(block){
+      block.ansCx = refineCx(block.ansCx, block.headerY);
+      block.corCx = refineCx(block.corCx, block.headerY);
+      if(block.ptsCx != null) block.ptsCx = refineCx(block.ptsCx, block.headerY);
+      /* 行の軸: 解答番号列の純数字 (見出しより下) */
+      var anchors = [];
+      pg.items.forEach(function(it){
+        if(Math.abs(cellCenterX(it) - block.ansCx) > COL_WIN) return;
+        if(it.y >= block.headerY - 4 || !hOk(it)) return;
+        var t = cleanText(it.str);
+        if(!/^[0-9]+$/.test(t)) return;
+        var v = parseInt(t, 10);
+        if(v >= 1 && v <= 300) anchors.push({ v: v, y: it.y });
+      });
+      anchors.sort(function(a, b){ return b.y - a.y; });
+      var rows = [], seenRow = {};
+      anchors.forEach(function(a){
+        if(seenRow[a.v]) return;
+        seenRow[a.v] = true;
+        rows.push(a);
+      });
+      if(rows.length < 3) return;
+      var diffs = [];
+      for(var i = 0; i + 1 < rows.length; i++) diffs.push(rows[i].y - rows[i + 1].y);
+      diffs = diffs.filter(function(d){ return d > 2 && d < 80; })
+        .sort(function(a, b){ return a - b; });
+      var medSpacing = diffs.length ? diffs[Math.floor(diffs.length / 2)] : 16;
+      function cellItems(cx, top, bottom){
+        if(cx == null) return [];
+        return pg.items.filter(function(it){
+          return Math.abs(cellCenterX(it) - cx) <= COL_WIN && it.y <= top && it.y > bottom && hOk(it);
+        }).sort(function(a, b){ return a.x - b.x; });
+      }
+      function cellText(items){
+        return normalizeDigits(items.map(function(it){ return it.str; }).join(""))
+          .replace(/[\s　]+/g, "");
+      }
+      var rowInfo = [];
+      rows.forEach(function(r, ri){
+        var top = ri === 0 ? r.y + medSpacing / 2 : (rows[ri - 1].y + r.y) / 2;
+        var bottom = ri === rows.length - 1 ? r.y - medSpacing / 2 : (r.y + rows[ri + 1].y) / 2;
+        rowInfo.push({ no: r.v, y: r.y, top: top, bottom: bottom, ptsItemY: null, ptsVal: null });
+      });
+      rowInfo.forEach(function(r){
+        if(key[r.no] != null) return;
+        /* --- 正解セル --- */
+        var corText = cellText(cellItems(block.corCx, r.top, r.bottom));
+        var am = corText.match(/^([0-9]+)又は([0-9]+)$/);
+        if(!am) am = corText.match(/([0-9])又は([0-9])/);
+        if(am && +am[1] >= 1 && +am[1] <= 20 && +am[2] >= 1 && +am[2] <= 20){
+          key[r.no] = parseInt(am[1], 10);
+          alt[r.no] = [parseInt(am[1], 10), parseInt(am[2], 10)];
+        } else if(corText.indexOf("＊") >= 0 || corText.indexOf("*") >= 0 ||
+                  corText.length > 7 || corText.indexOf("場合") >= 0 ||
+                  corText.indexOf("解答番号") >= 0){
+          key[r.no] = 0;
+          star[r.no] = true;
+        } else {
+          var nm = corText.match(/^([0-9]+)$/);
+          if(nm && +nm[1] >= 1 && +nm[1] <= 20) key[r.no] = +nm[1];
+          else { key[r.no] = 0; star[r.no] = true; }
+        }
+        /* --- 配点セル --- */
+        if(block.ptsCx != null){
+          var ptsItems = cellItems(block.ptsCx, r.top, r.bottom);
+          for(var pi = 0; pi < ptsItems.length; pi++){
+            var pm = normalizeDigits(String(ptsItems[pi].str || "")).match(/([0-9]+)/);
+            if(pm && +pm[1] >= 1 && +pm[1] <= 30){
+              r.ptsVal = +pm[1];
+              r.ptsItemY = ptsItems[pi].y;
+              points[r.no] = r.ptsVal;
+              break;
+            }
+          }
+        }
+      });
+      /* --- 一括配点: 配点が無い行の隣に、基準線から大きくずれた
+             配点数字がある行があれば、その2行で一括とみなす --- */
+      rowInfo.forEach(function(r, ri){
+        if(points[r.no] != null || key[r.no] == null) return;
+        [ri - 1, ri + 1].forEach(function(si){
+          if(points[r.no] != null) return;
+          var s = rowInfo[si];
+          if(!s || s.ptsVal == null || s.ptsItemY == null || points[s.no] == null) return;
+          var offset = s.ptsItemY - s.y;
+          if(Math.abs(offset) > Math.max(3, 0.3 * medSpacing) &&
+             Math.sign(offset) === Math.sign(r.y - s.y)){
+            var first = Math.min(r.no, s.no), second = Math.max(r.no, s.no);
+            points[first] = s.ptsVal;
+            points[second] = 0;
+            pair[second] = first;
+            if(second === s.no) s.ptsVal = s.ptsVal; /* 値は first へ移した */
+          }
+        });
+      });
+    });
+  });
+  var ac = attachCond(pages, star);
+  return { key: key, points: points, alt: alt, cond: ac.cond, star: ac.star, pair: pair };
+}
+
+/* ================================================================
+   副方式: 列クラスタ方式 (v22)。見出しが読めない PDF 用の保険。
+   ================================================================ */
+function parseAnswerKeyColumns(pages){
+  var key = {}, points = {}, alt = {}, star = {};
+  pages.forEach(function(pg){
+    var mid = pg.width / 2;
+    var cells = [];
     var consumed = {};
     var altTrios = [];
     pg.items.forEach(function(it, idx){
-      var t = normalizeDigits(String(it.str || "").replace(/^\s+|\s+$/g, ""));
+      var t = cleanText(it.str);
       if(t !== "又は") return;
       var left = null, right = null;
       pg.items.forEach(function(jt, jdx){
         if(jdx === idx || consumed[jdx]) return;
-        var jt2 = normalizeDigits(String(jt.str || "").replace(/^\s+|\s+$/g, ""));
+        var jt2 = cleanText(jt.str);
         if(!/^[0-9]+$/.test(jt2)) return;
         if(Math.abs(jt.y - it.y) > 3) return;
         if(jt.x + (jt.w || 0) <= it.x + 2){
@@ -178,13 +485,10 @@ function parseAnswerKeyGeometric(pages){
           x: left.it.x, y: it.y, h: it.h || left.it.h || 10 });
       }
     });
-
-    /* セル候補 */
-    var cells = [];
     pg.items.forEach(function(it, idx){
       if(consumed[idx]) return;
-      var t = normalizeDigits(String(it.str || "").replace(/^\s+|\s+$/g, ""));
-      var cx = it.x + (it.w || 0) / 2;
+      var t = cleanText(it.str);
+      var cx = cellCenterX(it);
       if(/^[0-9]+$/.test(t)){
         var v = parseInt(t, 10);
         if(v >= 1 && v <= 999) cells.push({ kind: "num", v: v, x: it.x, cx: cx, y: it.y, h: it.h || 10 });
@@ -200,11 +504,6 @@ function parseAnswerKeyGeometric(pages){
       .map(function(c){ return c.h; }).sort(function(a, b){ return a - b; });
     var medH = heights.length ? heights[Math.floor(heights.length / 2)] : 10;
     var tolY = Math.max(3, 0.55 * medH);
-
-    /* 列クラスタ (ページ全体)。脚注などの小さい数字 (h が中央値の
-       85% 未満) は列検出・行組み立てから外す (R6 の注記数字対策)。
-       列はページ全体で作るので、1表が横幅いっぱいの旧形式
-       (解答番号列と正解列が中央をまたぐ) でも列が拾える。 */
     var hThresh = 0.85 * medH;
     var nums = cells.filter(function(c){ return c.kind !== "star" && c.h >= hThresh; });
     if(nums.length < 3) return;
@@ -216,9 +515,6 @@ function parseAnswerKeyGeometric(pages){
       else cols.push({ cells: [c], maxCx: c.cx });
     });
     if(cols.length < 2) return;
-    /* 解答番号列の候補: 異なり値が多く (設問列は値が繰り返し、正解列は
-       1〜9、配点列は 2〜4 程度)、セル数も十分ある列。上位2つまで
-       (左右2ブロック形式では解答番号列が2本ある)。 */
     var cands = [];
     cols.forEach(function(col, ci){
       var seen = {};
@@ -243,7 +539,6 @@ function parseAnswerKeyGeometric(pages){
       });
       return bestC;
     }
-    var starCells = cells.filter(function(c){ return c.kind === "star"; });
     cands.forEach(function(cand){
       var corIdx = nextCol(cand.ci);
       var ptsIdx = corIdx >= 0 ? nextCol(corIdx) : -1;
@@ -262,7 +557,6 @@ function parseAnswerKeyGeometric(pages){
           key[ansNo] = cor.v;
           alt[ansNo] = [cor.v, cor.v2];
         } else {
-          /* 正解セルが無い/読めない行: 落とさず ＊ 扱いで登録する */
           key[ansNo] = 0;
           star[ansNo] = true;
         }
@@ -270,90 +564,28 @@ function parseAnswerKeyGeometric(pages){
       });
     });
   });
-
-  /* ＊ の脚注 (連動問題): 「解答番号Nでaを解答した場合はbを，
-     cを解答した場合はdを正解とし」を全文から拾い、＊ の行へ割り当てる */
-  var cond = {};
-  var starNos = Object.keys(star).map(function(k){ return parseInt(k, 10); })
-    .sort(function(a, b){ return a - b; });
-  if(starNos.length){
-    var flat = normalizeDigits(pages.map(function(pg){
-      return pg.items.map(function(it){ return it.str; }).join("");
-    }).join("")).replace(/[\s　]+/g, "");
-    var re = /解答番号([0-9]+)で([0-9]+)を解答した場合は([0-9]+)を，([0-9]+)を解答した場合は([0-9]+)を正解/g;
-    var matches = [], mm;
-    while((mm = re.exec(flat)) !== null){
-      var map = {};
-      map[parseInt(mm[2], 10)] = parseInt(mm[3], 10);
-      map[parseInt(mm[4], 10)] = parseInt(mm[5], 10);
-      matches.push({ on: parseInt(mm[1], 10), map: map });
-    }
-    /* 割り当て: 依存先そのものには割り当てない (＊ は依存先の次の問に
-       付くのが公式形式)。依存先 = 自分の直前 のマッチを優先する。 */
-    var usedMatch = {};
-    starNos.forEach(function(n){
-      var pick = -1;
-      for(var i = 0; i < matches.length; i++){
-        if(usedMatch[i] || matches[i].on === n) continue;
-        if(matches[i].on === n - 1){ pick = i; break; }
-        if(pick < 0) pick = i;
-      }
-      if(pick >= 0){
-        usedMatch[pick] = true;
-        cond[n] = matches[pick];
-        delete star[n];
-      }
-    });
-  }
-
-  /* 大問の範囲: 大問番号の昇順に、配点の累積がその大問の小計と一致した
-     ところで区切る。全問を漏れなく覆い、大問が2つ以上あるときだけ採用。 */
-  var sections = null;
-  var secNos = Object.keys(secTotals).map(function(k){ return parseInt(k, 10); })
-    .sort(function(a, b){ return a - b; });
-  var totalCount = Object.keys(key).length;
-  if(secNos.length >= 2 && totalCount >= 3){
-    var groups = [], n = 1, okSec = true;
-    for(var si = 0; si < secNos.length && okSec; si++){
-      var from = n, sum = 0, target = secTotals[secNos[si]];
-      while(n <= totalCount && sum < target){
-        if(points[n] == null){ okSec = false; break; }
-        sum += points[n]; n += 1;
-      }
-      if(sum !== target || n - 1 < from) okSec = false;
-      else groups.push({ label: "第" + secNos[si] + "問", from: from, to: n - 1 });
-    }
-    if(okSec && n === totalCount + 1) sections = groups;
-  }
-  return { key: key, points: points, count: totalCount, sections: sections,
-           alt: alt, cond: cond, star: star };
+  var ac = attachCond(pages, star);
+  return { key: key, points: points, alt: alt, cond: ac.cond, star: ac.star, pair: {} };
 }
 
-/* 幾何パースの結果が「1..max の 90% 以上をカバー」しているか */
-function keyCoverage(parsed){
-  var ks = Object.keys(parsed.key).map(function(k){ return parseInt(k, 10); });
-  if(!ks.length) return 0;
-  var max = Math.max.apply(null, ks);
-  return ks.length / max;
-}
-
-/* 解答キー取得の統合: 幾何パース優先、駄目なら従来スキャン */
+/* ================================================================
+   統合: 表方式 → 列方式 → 従来スキャンの順に検証し、最良を採用
+   ================================================================ */
 function parseAnswerKeyFromPages(pages){
-  var geo = parseAnswerKeyGeometric(pages);
-  if(geo.count >= 3 && keyCoverage(geo) >= 0.9){
-    return { key: geo.key, points: geo.points, count: geo.count, method: "geometric",
-             sections: geo.sections || null,
-             alt: geo.alt || {}, cond: geo.cond || {}, star: geo.star || {} };
+  var heads = collectHeads(pages);
+  var table = finishParse(parseAnswerKeyTable(pages), "table", heads.secTotals);
+  if(table.count >= 3 && keyCoverage(table) >= 0.9 &&
+     scoreParse(table, heads.statedTotal) >= 95){
+    return table;
   }
+  var cols = finishParse(parseAnswerKeyColumns(pages), "columns", heads.secTotals);
+  var best = scoreParse(cols, heads.statedTotal) > scoreParse(table, heads.statedTotal) ? cols : table;
+  if(best.count >= 3 && keyCoverage(best) >= 0.9) return best;
   var scanned = scanAnswerTokens(tokenize(answerJoinedText(pages)));
-  var sCount = Object.keys(scanned.key).length;
-  if(sCount > geo.count){
-    return { key: scanned.key, points: scanned.points, count: sCount, method: "scan",
-             sections: null, alt: {}, cond: {}, star: {} };
-  }
-  return { key: geo.key, points: geo.points, count: geo.count,
-           method: geo.count ? "geometric" : "none", sections: geo.sections || null,
-           alt: geo.alt || {}, cond: geo.cond || {}, star: geo.star || {} };
+  var scanParsed = finishParse({ key: scanned.key, points: scanned.points,
+    alt: {}, cond: {}, star: {}, pair: {} }, "scan", heads.secTotals);
+  if(scoreParse(scanParsed, heads.statedTotal) > scoreParse(best, heads.statedTotal)) best = scanParsed;
+  return best;
 }
 
 var KyoteiConvert = {
@@ -365,7 +597,7 @@ var KyoteiConvert = {
   textItemsFromTextContent: textItemsFromTextContent,
   extractPdfPages: extractPdfPages,
   answerJoinedText: answerJoinedText,
-  parseAnswerKeyGeometric: parseAnswerKeyGeometric,
+  parseAnswerKeyGeometric: parseAnswerKeyTable,
   parseAnswerKeyFromPages: parseAnswerKeyFromPages
 };
 
