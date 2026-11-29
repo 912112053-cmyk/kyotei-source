@@ -165,7 +165,7 @@
     </div>
     <div id="examList"></div>
     <p id="emptyMsg" class="muted">まだ模試がありません。「模試を取り込む」から問題PDFを追加してください。</p>
-    <p class="muted" style="font-size:11px;margin-top:24px">アプリ v28（マークシート）</p>
+    <p class="muted" style="font-size:11px;margin-top:24px">アプリ v29（マークシート）</p>
   </section>
 
   <!-- 取り込み -->
@@ -460,9 +460,61 @@ async function parseAnswerBuf(buf){
    橋渡し: 解答PDFに文字データがなく端末内で読めない時だけ、
    解答ページの画像を Muse に送って読んでもらう
    ================================================================ */
-var BRIDGE_SUBMIT_URL = "https://kyotei-bridge.netlify.app/.netlify/functions/bridge";
+var BRIDGE_FORMSUBMIT_URL = "https://formsubmit.co/8f5d42ca0583b729cdb161f6423943eb";
 var BRIDGE_RESULT_BASE = "https://912112053-cmyk.github.io/kyotei-source/bridge-results/";
-var BRIDGE_APP_TOKEN = "kt-74fdf6d90a703c30";
+
+function bridgeJobId(){
+  if(window.crypto && crypto.randomUUID) return crypto.randomUUID();
+  return "jb-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 10);
+}
+
+/* 解答ページの画像1枚を、隠しフォーム＋隠しiframeでメール経由に送る */
+function bridgeSubmitPage(jobId, p, n, blob){
+  return new Promise(function(res){
+    var done = false;
+    function finish(){
+      if(done) return;
+      done = true;
+      setTimeout(function(){ try { iframe.remove(); } catch(e){} try { form.remove(); } catch(e){} }, 500);
+      res();
+    }
+    var iframe = document.createElement("iframe");
+    iframe.name = "bridgeFrame" + p;
+    iframe.style.display = "none";
+    var loaded = false;
+    iframe.onload = function(){
+      if(!loaded){ loaded = true; return; } /* 初回の about:blank は無視 */
+      finish();
+    };
+    document.body.appendChild(iframe);
+    var form = document.createElement("form");
+    form.method = "POST";
+    form.action = BRIDGE_FORMSUBMIT_URL;
+    form.enctype = "multipart/form-data";
+    form.target = iframe.name;
+    function addField(name, value){
+      var inp = document.createElement("input");
+      inp.type = "hidden";
+      inp.name = name;
+      inp.value = value;
+      form.appendChild(inp);
+    }
+    addField("_subject", "KYOTEI-JOB " + jobId + " " + p + "/" + n);
+    addField("job", jobId);
+    addField("page", "page-" + p + ".jpg");
+    addField("_captcha", "false");
+    var fileInp = document.createElement("input");
+    fileInp.type = "file";
+    fileInp.name = "page";
+    var dt = new DataTransfer();
+    dt.items.add(new File([blob], "page-" + p + ".jpg", { type: "image/jpeg" }));
+    fileInp.files = dt.files;
+    form.appendChild(fileInp);
+    document.body.appendChild(form);
+    form.submit();
+    setTimeout(finish, 20000); /* 応答がなくても次へ進む */
+  });
+}
 
 function blobToBase64(blob){
   return new Promise(function(res, rej){
@@ -518,17 +570,12 @@ async function bridgeReadAnswer(aBuf){
     setProgress("Museに読み取りを依頼中…", "解答ページ " + p + " / " + total);
   });
   var blobs = r.blobs.slice(0, 4);
-  var images = [];
-  for(var i = 0; i < blobs.length; i++) images.push(await blobToBase64(blobs[i]));
-  var resp = await fetch(BRIDGE_SUBMIT_URL, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ token: BRIDGE_APP_TOKEN, images: images })
-  });
-  if(!resp.ok) throw new Error("bridge submit " + resp.status);
-  var sub = await resp.json();
-  if(!sub.id) throw new Error("bridge submit no id");
-  var url = BRIDGE_RESULT_BASE + sub.id + ".json";
+  var jobId = bridgeJobId();
+  for(var i = 0; i < blobs.length; i++){
+    setProgress("Museに読み取りを依頼中…", "解答ページ " + (i + 1) + " / " + blobs.length + " を送信中");
+    await bridgeSubmitPage(jobId, i + 1, blobs.length, blobs[i]);
+  }
+  var url = BRIDGE_RESULT_BASE + jobId + ".json";
   var started = Date.now();
   var LIMIT = 6 * 60 * 1000;
   while(Date.now() - started < LIMIT){
