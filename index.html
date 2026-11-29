@@ -165,7 +165,7 @@
     </div>
     <div id="examList"></div>
     <p id="emptyMsg" class="muted">まだ模試がありません。「模試を取り込む」から問題PDFを追加してください。</p>
-    <p class="muted" style="font-size:11px;margin-top:24px">アプリ v27（マークシート）</p>
+    <p class="muted" style="font-size:11px;margin-top:24px">アプリ v28（マークシート）</p>
   </section>
 
   <!-- 取り込み -->
@@ -771,7 +771,7 @@ function saveSolveState(){
   if(!solveExam) return;
   try{
     localStorage.setItem(marksKey(solveExam.id),
-      JSON.stringify({ m: solveMarks, e: solveElapsed, f: solveFinished ? 1 : 0, s: sheetSecIdx }));
+      JSON.stringify({ m: solveMarks, e: solveElapsed, f: solveFinished ? 1 : 0, s: sheetSecIdx, g: sheetGraded ? 1 : 0 }));
   }catch(e){}
 }
 function loadSolveState(examId){
@@ -779,7 +779,8 @@ function loadSolveState(examId){
   try{ s = JSON.parse(localStorage.getItem(marksKey(examId)) || "null"); }catch(e){}
   solveMarks = (s && s.m) || {};
   solveElapsed = (s && s.e) || 0;
-  solveFinished = !!(s && s.f);
+  sheetGraded = !!(s && s.g);
+  solveFinished = !!(s && s.f) || sheetGraded;
   sheetSecIdx = (s && typeof s.s === "number") ? s.s : 0;
 }
 function inkKey(examId){ return "kyotei-ink-" + examId; }
@@ -839,7 +840,6 @@ function openSolve(exam){
   solveExam = exam;
   loadSolveState(exam.id);
   loadInk(exam.id);
-  sheetGraded = false;
   inkTool = null;
   inkDrawing = null;
   solveWasCounting = false;
@@ -1202,14 +1202,17 @@ function buildSheet(){
       var v = parseInt(b.getAttribute("data-v"), 10);
       if(solveMarks[n] === v) delete solveMarks[n];
       else solveMarks[n] = v;
-      if(sheetGraded) clearGrading();
       paintRow(n);
       updateUnmarked();
+      /* 採点済みなら表示を消さず、その場で再計算して描き直す */
+      if(sheetGraded) paintGrading();
       saveSolveState();
     });
   });
   for(var q = 1; q <= exam.questionCount; q++) paintRow(q);
   updateUnmarked();
+  /* 採点済みの状態で開き直したら、採点表示をそのまま復元する */
+  if(sheetGraded && hasKey()) paintGrading();
 }
 function paintRow(n){
   document.querySelectorAll('.bubble[data-n="' + n + '"]').forEach(function(b){
@@ -1245,7 +1248,6 @@ function clearGrading(){
 
 function openSheet(){
   if(!solveExam) return;
-  sheetGraded = false;
   buildSheet();
   $("sheetOverlay").hidden = false;
   $("sheetOverlay").scrollTop = 0;
@@ -1261,7 +1263,10 @@ $("sheetOverlay").addEventListener("click", function(e){
 });
 
 /* ---------- 採点 ---------- */
-function gradeSheet(){
+/* 採点表示の描画だけを行う（得点バナー・○×・正解ヒント・大問別点数）。
+   採点ボタンからも、開き直したときの復元からも、マーク変更時の再描画からも使う。
+   タイマー停止・保存・トーストはここでは行わない。 */
+function paintGrading(){
   if(!solveExam || !hasKey()) return;
   var key = solveExam.answerKey;
   var total = 0, max = 0;
@@ -1291,8 +1296,6 @@ function gradeSheet(){
     }
   }
   sheetGraded = true;
-  solveFinished = true;   /* 採点したらタイマーは止める（再開は手動ボタン） */
-  setCounting(false);
   var banner = $("scoreBanner");
   var secs = solveExam.sections;
   if(secs && secs.length >= 2){
@@ -1314,8 +1317,16 @@ function gradeSheet(){
   }
   banner.className = "show";
   $("sheetExport").hidden = false;
+  return { total: total, max: max };
+}
+function gradeSheet(){
+  if(!solveExam || !hasKey()) return;
+  var r = paintGrading();
+  if(!r) return;
+  solveFinished = true;   /* 採点したらタイマーは止める（再開は手動ボタン） */
+  setCounting(false);
   saveSolveState();
-  toast("採点しました：" + total + " / " + max + "点");
+  toast("採点しました：" + r.total + " / " + r.max + "点");
 }
 $("sheetGrade").addEventListener("click", gradeSheet);
 
