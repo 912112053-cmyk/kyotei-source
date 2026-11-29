@@ -165,7 +165,7 @@
     </div>
     <div id="examList"></div>
     <p id="emptyMsg" class="muted">まだ模試がありません。「模試を取り込む」から問題PDFを追加してください。</p>
-    <p class="muted" style="font-size:11px;margin-top:24px">アプリ v24（マークシート）</p>
+    <p class="muted" style="font-size:11px;margin-top:24px">アプリ v25（マークシート）</p>
   </section>
 
   <!-- 取り込み -->
@@ -189,18 +189,7 @@
       <button class="btn" id="impCancel">キャンセル</button>
       <button class="btn solid" id="impStart">取り込む</button>
     </div>
-    <div id="aiKeyBox" hidden>
-      <p><strong>解答PDFが読み取れませんでした。</strong>画像だけのPDFなどは、AI（Google Gemini）で読み取れます。APIキーを入力してください（初回だけ。キーはこの端末の中にだけ保存されます）。キーは Google AI Studio で無料で取得できます。</p>
-      <label class="fld"><span>Gemini APIキー</span>
-        <input type="password" id="aiKeyInput" placeholder="APIキー" autocomplete="off">
-      </label>
-      <div class="row">
-        <button class="btn" id="aiKeyCancel">やめる</button>
-        <button class="btn solid" id="aiKeySave">保存して読み取る</button>
-      </div>
-    </div>
-    <p class="muted">通常、変換はすべてこの端末の中（ブラウザ内）で行われ、PDFが外部サーバーに送信されることはありません。ただし、解答PDFが画像だけなどで読み取れない場合に限り、設定したAPIキーを使って解答ページの画像を Google の AI に送って読み取ります。初回は描画エンジンの取得で通信が発生します。</p>
-    <p><button class="btn small" id="aiKeyOpen">AI読み取り用キーの設定／変更</button></p>
+    <p class="muted">変換はすべてこの端末の中（ブラウザ内）で行われます。PDFが外部サーバーに送信されることはありません。初回は描画エンジンの取得で通信が発生します。</p>
   </section>
 </main>
 
@@ -468,165 +457,15 @@ async function parseAnswerBuf(buf){
 }
 
 /* ================================================================
-   AI読み取りフォールバック（v24）
-   通常のパースで解答が読み取れない場合（画像だけのPDFなど）だけ、
-   解答ページの画像を Google Gemini に送って表を読ませる。
-   キーは利用者自身のもので、この端末の localStorage にだけ保存する。
-   ================================================================ */
-var AI_KEY_LS = "kyotei-gemini-key";
-var AI_MODEL = "gemini-2.5-flash";
-function getAIKey(){
-  try{ return localStorage.getItem(AI_KEY_LS) || ""; }catch(e){ return ""; }
-}
-function askAIKey(){
-  return new Promise(function(resolve){
-    var box = $("aiKeyBox"), input = $("aiKeyInput");
-    input.value = getAIKey();
-    box.hidden = false;
-    box.scrollIntoView({ block: "center" });
-    function done(v){
-      box.hidden = true;
-      $("aiKeySave").onclick = null;
-      $("aiKeyCancel").onclick = null;
-      resolve(v);
-    }
-    $("aiKeySave").onclick = function(){
-      var v = input.value.trim();
-      if(!v){ done(null); return; }
-      try{ localStorage.setItem(AI_KEY_LS, v); }catch(e){}
-      done(v);
-    };
-    $("aiKeyCancel").onclick = function(){ done(null); };
-  });
-}
-$("aiKeyOpen").addEventListener("click", function(){ askAIKey(); });
-
-var AI_PROMPT = "あなたは共通テストの「解答・配点表」の画像を読み取る係です。画像の表の全ての行を読み取り、JSONだけを返してください（説明文やコードフェンスは付けない）。\n"
-  + "形式: {\"rows\":[{\"no\":1,\"correct\":3,\"points\":3}],\"sections\":[{\"label\":\"第1問\",\"from\":1,\"to\":8}]}\n"
-  + "ルール:\n"
-  + "- rows は解答番号の昇順に全行入れる。\n"
-  + "- 正解が「2又は4」のような複数正解の行は、correct に最初の数字を入れ、\"alt\":[2,4] を追加する。\n"
-  + "- 正解欄が「＊」の連動問題は、脚注の条件を読んで \"cond\":{\"on\":依存先の解答番号,\"map\":{\"依存先の答え\":その場合の正解}} を追加し、correct は 0 にする。\n"
-  + "- 配点が2行にまたがる一括配点では、前の行に合計の配点を入れ、後ろの行は points を 0 にして \"pairWith\":前の行の番号 を追加する。\n"
-  + "- sections は大問の区切りが表から分かる場合のみ入れる。分からなければ空配列にする。\n"
-  + "- 読み取れない行は rows に入れない。";
-
-function blobToBase64(blob){
-  return new Promise(function(res, rej){
-    var fr = new FileReader();
-    fr.onload = function(){
-      var s = String(fr.result || "");
-      res(s.substring(s.indexOf(",") + 1));
-    };
-    fr.onerror = function(){ rej(new Error("画像の変換に失敗しました")); };
-    fr.readAsDataURL(blob);
-  });
-}
-
-async function aiReadAnswerKey(aBuf){
-  var apiKey = getAIKey();
-  if(!apiKey){
-    hideProgress();
-    apiKey = await askAIKey();
-    if(!apiKey) return null;
-  }
-  setProgress("AIで解答を読み取り中…", "解答ページの画像をAIに送っています");
-  var r = await renderAllPages(aBuf, function(p, total){
-    setProgress("AIで解答を読み取り中…", "解答ページ " + p + " / " + total + " を画像化");
-  });
-  var parts = [{ text: AI_PROMPT }];
-  var pagesToSend = Math.min(r.blobs.length, 6);
-  for(var i = 0; i < pagesToSend; i++){
-    parts.push({ inline_data: { mime_type: "image/jpeg", data: await blobToBase64(r.blobs[i]) } });
-  }
-  setProgress("AIで解答を読み取り中…", "AIの応答を待っています");
-  var resp;
-  try{
-    resp = await fetch(
-      "https://generativelanguage.googleapis.com/v1beta/models/" + AI_MODEL + ":generateContent",
-      { method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-        body: JSON.stringify({ contents: [{ parts: parts }],
-          generationConfig: { responseMimeType: "application/json", temperature: 0 } }) });
-  }catch(e){
-    throw new Error("AI読み取りに失敗しました（通信エラー）");
-  }
-  if(!resp.ok){
-    if(resp.status === 400 || resp.status === 401 || resp.status === 403){
-      throw new Error("APIキーが使えませんでした。キーを確認してください");
-    }
-    throw new Error("AI読み取りに失敗しました（" + resp.status + "）");
-  }
-  var data = await resp.json();
-  var text = "";
-  try{
-    text = data.candidates[0].content.parts.map(function(p){ return p.text || ""; }).join("");
-  }catch(e){}
-  text = text.replace(/```json|```/g, "").trim();
-  var obj;
-  try{ obj = JSON.parse(text); }
-  catch(e){ throw new Error("AIの応答を解釈できませんでした"); }
-  var key = {}, points = {}, alt = {}, cond = {}, pair = {};
-  (obj.rows || []).forEach(function(row){
-    var no = +row.no;
-    if(!(no >= 1 && no <= 300)) return;
-    key[no] = +row.correct || 0;
-    if(row.alt && row.alt.length) alt[no] = row.alt.map(function(v){ return +v; });
-    if(row.cond && row.cond.on){
-      var map = {};
-      Object.keys(row.cond.map || {}).forEach(function(k){ map[+k] = +row.cond.map[k]; });
-      cond[no] = { on: +row.cond.on, map: map };
-      key[no] = 0;
-    }
-    if(row.points != null && +row.points >= 0) points[no] = +row.points;
-    if(row.pairWith) pair[no] = +row.pairWith;
-  });
-  var count = Object.keys(key).length;
-  if(count < 3) throw new Error("AIでも解答を読み取れませんでした");
-  var sections = null;
-  if(obj.sections && obj.sections.length >= 2){
-    var okS = true, expectFrom = 1;
-    var secs = obj.sections.map(function(s){
-      return { label: String(s.label || ""), from: +s.from, to: +s.to };
-    });
-    secs.forEach(function(s){
-      if(s.from !== expectFrom || s.to < s.from) okS = false;
-      expectFrom = s.to + 1;
-    });
-    if(okS && expectFrom === count + 1) sections = secs;
-  }
-  var maxNo = Math.max.apply(null, Object.keys(key).map(function(k){ return +k; }));
-  var gaps = [], missingPoints = [];
-  for(var n = 1; n <= maxNo; n++){
-    if(key[n] == null) gaps.push(n);
-    else if(points[n] == null && pair[n] == null) missingPoints.push(n);
-  }
-  return { key: key, points: points, sections: sections, alt: alt, cond: cond,
-           star: {}, pair: pair, gaps: gaps, missingPoints: missingPoints,
-           count: count, method: "ai" };
-}
-
-/* ================================================================
    変換： 解答キー抽出 + 全ページ画像化（数秒で終わる）
    ================================================================ */
 async function convertExam(opts){
   var answerKey = {}, points = {}, parsedSections = null;
   var altKeys = {}, condKeys = {}, starKeys = {}, pairKeys = {};
-  var keyGaps = [], keyMissingPoints = [], aiError = "";
+  var keyGaps = [], keyMissingPoints = [];
   if(opts.aBuf){
     setProgress("解答PDFを解析中…", "");
     var parsed = await parseAnswerBuf(opts.aBuf);
-    /* 通常パースで読み切れていなければ、AI読み取りに自動で切り替える */
-    var pCount = Object.keys(parsed.key || {}).length;
-    var pMax = pCount ? Math.max.apply(null, Object.keys(parsed.key).map(function(k){ return +k; })) : 0;
-    if(pCount < 3 || (pMax > 0 && pCount / pMax < 0.9)){
-      try{
-        var aiParsed = await aiReadAnswerKey(opts.aBuf);
-        if(aiParsed) parsed = aiParsed;
-      }catch(aiErr){
-        aiError = aiErr && aiErr.message ? aiErr.message : "AI読み取りに失敗しました";
-      }
-    }
     answerKey = parsed.key; points = parsed.points;
     parsedSections = parsed.sections || null;
     altKeys = parsed.alt || {}; condKeys = parsed.cond || {}; starKeys = parsed.star || {};
@@ -641,7 +480,7 @@ async function convertExam(opts){
     pageImages: r.blobs, pageCount: r.pageCount, renderEngine: r.renderEngine,
     answerKey: answerKey, points: points, sections: parsedSections,
     altKeys: altKeys, condKeys: condKeys, starKeys: starKeys, pairKeys: pairKeys,
-    keyGaps: keyGaps, keyMissingPoints: keyMissingPoints, aiError: aiError,
+    keyGaps: keyGaps, keyMissingPoints: keyMissingPoints,
     questionCount: keyCount > 0 ? keyCount : DEFAULT_ROWS
   };
 }
@@ -1532,7 +1371,6 @@ $("impStart").addEventListener("click", async function(){
     if((r.keyGaps && r.keyGaps.length) || (r.keyMissingPoints && r.keyMissingPoints.length)){
       warn = " ※一部の正解・配点が読み取れませんでした";
     }
-    if(r.aiError) warn += " ※" + r.aiError;
     toast(keyCount
       ? "取り込みました（全" + r.questionCount + "問・正解 " + keyCount + "問分）" + warn
       : "取り込みました（正解は未設定です）");
