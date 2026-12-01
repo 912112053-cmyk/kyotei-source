@@ -165,7 +165,7 @@
     </div>
     <div id="examList"></div>
     <p id="emptyMsg" class="muted">まだ模試がありません。「模試を取り込む」から問題PDFを追加してください。</p>
-    <p class="muted" style="font-size:11px;margin-top:24px">アプリ v29（マークシート）</p>
+    <p class="muted" style="font-size:11px;margin-top:24px">アプリ v30（マークシート）</p>
   </section>
 
   <!-- 取り込み -->
@@ -631,7 +631,7 @@ async function convertExam(opts){
   });
   var keyCount = Object.keys(answerKey).length;
   return {
-    pageImages: r.blobs, pageCount: r.pageCount, renderEngine: r.renderEngine,
+    pageImages: await blobsToBuffers(r.blobs), pageCount: r.pageCount, renderEngine: r.renderEngine,
     answerKey: answerKey, points: points, sections: parsedSections,
     altKeys: altKeys, condKeys: condKeys, starKeys: starKeys, pairKeys: pairKeys,
     keyGaps: keyGaps, keyMissingPoints: keyMissingPoints,
@@ -639,11 +639,61 @@ async function convertExam(opts){
   };
 }
 
-/* 旧レコード（v10以前: generatedHTML のみ）用にページ画像だけを作り直す */
-async function ensurePageImages(exam){
-  if(exam.pageImages && exam.pageImages.length) return true;
+/* ページ画像の保存形式について:
+   iOS Safari では IndexedDB に Blob のまま保存すると、後日（ブラウザ再起動後など）
+   実データが読み出せなくなり、壊れた画像アイコンだけが表示されることがある。
+   そのためページ画像は ArrayBuffer で保存する。旧レコードの Blob もそのまま扱える。 */
+function pageToBlob(p){
+  if(!p) return null;
+  if(p instanceof Blob) return p;
+  return new Blob([p], { type: "image/jpeg" });
+}
+async function blobsToBuffers(blobs){
+  var out = [];
+  for(var i = 0; i < blobs.length; i++) out.push(await blobs[i].arrayBuffer());
+  return out;
+}
+/* 保存済みページ画像が実際に読めるか確認する。1枚でも読めなければ false */
+async function pageImagesUsable(exam){
+  var imgs = exam.pageImages || [];
+  if(!imgs.length) return false;
+  for(var i = 0; i < imgs.length; i++){
+    var p = imgs[i];
+    try{
+      if(p instanceof Blob){
+        if(!p.size) return false;
+        var buf = await p.slice(0, 4096).arrayBuffer();
+        if(!buf || !buf.byteLength) return false;
+      } else if(!p || !p.byteLength) return false;
+    }catch(e){ return false; }
+  }
+  return true;
+}
+/* 旧形式（Blob）のまま読めるレコードは ArrayBuffer 形式へ移行して保存し直す */
+async function migratePageImages(exam){
+  var imgs = exam.pageImages || [];
+  if(!imgs.length || !(imgs[0] instanceof Blob)) return;
+  try{
+    exam.pageImages = await blobsToBuffers(imgs);
+    await idbPut(exam);
+  }catch(e){ /* 移行に失敗しても表示自体は続けられる */ }
+}
+
+/* ページ画像を用意する。旧レコード（v10以前: generatedHTML のみ）は作り直し、
+   保存済み画像が壊れていたら問題PDFから描き直す（自動修復）。
+   force=true のときは読めるかどうかの確認を省いて必ず描き直す。 */
+async function ensurePageImages(exam, force){
+  if(!force && exam.pageImages && exam.pageImages.length){
+    if(await pageImagesUsable(exam)){
+      await migratePageImages(exam);
+      return true;
+    }
+    /* 画像が壊れている → 下の描き直しへ */
+  }
   if(!exam.questionPDF){
-    toast("元の問題PDFがないため表示できません");
+    toast(exam.pageImages && exam.pageImages.length
+      ? "ページ画像が壊れていて、元の問題PDFもないため表示できません"
+      : "元の問題PDFがないため表示できません");
     return false;
   }
   try{
@@ -651,7 +701,7 @@ async function ensurePageImages(exam){
     var r = await renderAllPages(exam.questionPDF, function(p, total){
       setProgress("ページを描画中…", "ページ " + p + " / " + total);
     });
-    exam.pageImages = r.blobs;
+    exam.pageImages = await blobsToBuffers(r.blobs);
     exam.pageCount = r.pageCount;
     exam.renderEngine = r.renderEngine;
     delete exam.generatedHTML; /* 旧方式の生成HTMLはもう使わない */
@@ -739,6 +789,7 @@ async function ensureAnswerData(exam){
 
 async function onExamAction(action, exam, btnEl){
   if(action === "solve"){
+    solveImgHealTried = false;
     if(await ensurePageImages(exam)){
       await ensureAnswerData(exam);
       openSolve(exam);
@@ -797,6 +848,7 @@ async function onExamAction(action, exam, btnEl){
    スクロール連動の自動開閉はしない。
    ================================================================ */
 var solveExam = null;
+var solveImgHealTried = false; /* 画像が壊れていたときの自動修復を試したか */
 var solveMarks = {};       /* {解答番号: 選んだ数字} */
 var solveElapsed = 0;
 var solveTimerId = null;
@@ -883,6 +935,15 @@ document.addEventListener("visibilitychange", function(){
   }
 });
 
+/* ページ画像の読み込みに失敗したら、問題PDFから描き直して開き直す（1回だけ） */
+function onSolveImgError(exam){
+  if(solveImgHealTried || solveExam !== exam) return;
+  solveImgHealTried = true;
+  (async function(){
+    if(await ensurePageImages(exam, true)) openSolve(exam);
+  })();
+}
+
 function openSolve(exam){
   solveExam = exam;
   loadSolveState(exam.id);
@@ -906,14 +967,15 @@ function openSolve(exam){
   solveObjectURLs.forEach(function(u){ URL.revokeObjectURL(u); });
   solveObjectURLs = [];
   solvePages = [];
-  (exam.pageImages || []).forEach(function(blob, idx){
-    var url = URL.createObjectURL(blob);
+  (exam.pageImages || []).forEach(function(p0, idx){
+    var url = URL.createObjectURL(pageToBlob(p0));
     solveObjectURLs.push(url);
     var wrap = document.createElement("div");
     wrap.className = "pagewrap";
     var img = document.createElement("img");
     img.src = url;
     img.alt = "";
+    img.addEventListener("error", function(){ onSolveImgError(exam); });
     var canvas = document.createElement("canvas");
     canvas.className = "ink";
     wrap.appendChild(img);
