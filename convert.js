@@ -32,6 +32,8 @@ function esc(s){
 function normalizeDigits(s){
   return String(s).replace(/[０-９]/g, function(c){
     return String.fromCharCode(c.charCodeAt(0) - 0xFF10 + 0x30);
+  }).replace(/[①-⑳]/g, function(c){
+    return String(c.charCodeAt(0) - 0x2460 + 1);
   });
 }
 function countJapanese(text){
@@ -135,6 +137,21 @@ function collectHeads(pages){
         if(tm) statedTotal = parseInt(tm[1], 10);
       }
     });
+    /* 第N問や（小計）が複数itemに割れている表向け: 行に結合してから拾う */
+    buildLines(pg.items).forEach(function(line){
+      var re, m;
+      re = /第([0-9]+)問/g;
+      while((m = re.exec(line.text)) !== null){
+        heads.push({ no: parseInt(m[1], 10),
+                     x: spanCenter(line, m.index, m[0].length), y: line.y });
+      }
+      re = /[（(]([0-9]{1,3})[）)]/g;
+      while((m = re.exec(line.text)) !== null){
+        subs.push({ v: parseInt(m[1], 10),
+                    x: spanCenter(line, m.index, m[0].length), y: line.y });
+      }
+    });
+    heads.sort(function(a, b){ return b.y - a.y; });
     heads.forEach(function(hd){
       if(secTotals[hd.no] != null) return;
       var best = null;
@@ -167,6 +184,71 @@ function computeSections(key, points, secTotals){
     else groups.push({ label: "第" + secNos[si] + "問", from: from, to: n - 1 });
   }
   return (okSec && n === totalCount + 1) ? groups : null;
+}
+
+/* 小計がない表向け: 各行の大問ラベル (第N問) から範囲を決める。
+   ラベルは行内に横書きの場合と、大問列に縦書き (第/数字/問) の
+   場合がある。全解答番号にラベルが付き、番号順に大問が単調に
+   進む時だけ採用する。 */
+function sectionsFromRowLabels(pages, key){
+  var maxNo = 0;
+  Object.keys(key).forEach(function(k){ maxNo = Math.max(maxNo, parseInt(k, 10)); });
+  if(maxNo < 3) return null;
+  var secOf = {};
+  pages.forEach(function(pg){
+    var lines = buildLines(pg.items);
+    detectBlocks(pg).forEach(function(block){
+      pg.items.forEach(function(it){
+        var t = cleanText(it.str);
+        if(!/^[0-9]+$/.test(t)) return;
+        var v = parseInt(t, 10);
+        if(v < 1 || v > maxNo || key[v] == null || secOf[v] != null) return;
+        if(it.y >= block.headerY - 4) return;
+        if(Math.abs(cellCenterX(it) - block.ansCx) > 22) return;
+        var sec = null;
+        /* 横書きラベル: 同じ行の左側にある 第N問 */
+        lines.forEach(function(line){
+          if(sec != null || Math.abs(line.y - it.y) > 8) return;
+          var re = /第([0-9]+)問/g, m;
+          while((m = re.exec(line.text)) !== null){
+            var cx = spanCenter(line, m.index, m[0].length);
+            if(cx != null && cx < block.ansCx - 10) sec = parseInt(m[1], 10);
+          }
+        });
+        /* 縦書きラベル: 第 (上) / 数字 (行と同じ高さ) / 問 (下) */
+        if(sec == null){
+          pg.items.forEach(function(dai){
+            if(sec != null || cleanText(dai.str) !== "第") return;
+            if(dai.x >= block.ansCx - 10) return;
+            var dyTop = dai.y - it.y;
+            if(dyTop < 5 || dyTop > 35) return;
+            var digit = null, mon = false;
+            pg.items.forEach(function(jt){
+              if(Math.abs(jt.x - dai.x) > 4) return;
+              var jt2 = cleanText(jt.str);
+              if(/^[0-9]$/.test(jt2) && Math.abs(jt.y - it.y) <= 8)
+                digit = parseInt(jt2, 10);
+              var dyBot = it.y - jt.y;
+              if(jt2 === "問" && dyBot >= 5 && dyBot <= 35) mon = true;
+            });
+            if(digit != null && mon) sec = digit;
+          });
+        }
+        if(sec != null) secOf[v] = sec;
+      });
+    });
+  });
+  var groups = [], prev = 0;
+  for(var n = 1; n <= maxNo; n++){
+    if(secOf[n] == null || secOf[n] < prev) return null;
+    if(secOf[n] !== prev){
+      groups.push({ label: "第" + secOf[n] + "問", from: n, to: n });
+      prev = secOf[n];
+    } else {
+      groups[groups.length - 1].to = n;
+    }
+  }
+  return groups.length >= 2 ? groups : null;
 }
 
 /* ＊ の脚注 (連動問題) を全文から拾い、＊ の行へ割り当てる。
@@ -230,10 +312,11 @@ function scoreParse(parsed, statedTotal){
   if(parsed.sections) s += 5;
   return s;
 }
-function finishParse(raw, method, secTotals){
+function finishParse(raw, method, secTotals, pages){
   raw.method = method;
   raw.count = Object.keys(raw.key).length;
-  raw.sections = computeSections(raw.key, raw.points, secTotals);
+  raw.sections = computeSections(raw.key, raw.points, secTotals) ||
+    (pages ? sectionsFromRowLabels(pages, raw.key) : null);
   var q = qualityOf(raw.key, raw.points, raw.pair);
   raw.gaps = q.gaps;
   raw.missingPoints = q.missingPoints;
@@ -299,6 +382,36 @@ function detectBlocks(pg){
       }
       idx = p + 4;
     }
+  });
+  if(blocks.length) return blocks;
+  /* 二段見出し (解答/番号・正/解・配/点 が上下に分かれる表) */
+  function stacked(top, bottom){
+    var out = [];
+    pg.items.forEach(function(it){
+      if(cleanText(it.str) !== top) return;
+      pg.items.forEach(function(jt){
+        if(cleanText(jt.str) !== bottom) return;
+        var dy = it.y - jt.y;
+        if(dy > 0 && dy < 30 && Math.abs(cellCenterX(it) - cellCenterX(jt)) < 15){
+          out.push({ cx: cellCenterX(jt), y: jt.y });
+        }
+      });
+    });
+    return out;
+  }
+  stacked("解答", "番号").forEach(function(ans){
+    var cor = stacked("正", "解").filter(function(c){
+      return c.cx > ans.cx && Math.abs(c.y - ans.y) < 5;
+    })[0];
+    if(!cor) cor = stacked("解", "答").filter(function(c){
+      return c.cx > ans.cx && Math.abs(c.y - ans.y) < 5;
+    })[0];
+    if(!cor) return;
+    var pts = stacked("配", "点").filter(function(c){
+      return c.cx > cor.cx && Math.abs(c.y - ans.y) < 5;
+    })[0];
+    blocks.push({ ansCx: ans.cx, corCx: cor.cx,
+                  ptsCx: pts ? pts.cx : null, headerY: ans.y });
   });
   return blocks;
 }
@@ -373,7 +486,7 @@ function parseAnswerKeyTable(pages){
         seenRow[a.v] = true;
         rows.push(a);
       });
-      if(rows.length < 3) return;
+      if(!rows.length) return;
       var diffs = [];
       for(var i = 0; i + 1 < rows.length; i++) diffs.push(rows[i].y - rows[i + 1].y);
       diffs = diffs.filter(function(d){ return d > 2 && d < 80; })
@@ -573,17 +686,17 @@ function parseAnswerKeyColumns(pages){
    ================================================================ */
 function parseAnswerKeyFromPages(pages){
   var heads = collectHeads(pages);
-  var table = finishParse(parseAnswerKeyTable(pages), "table", heads.secTotals);
+  var table = finishParse(parseAnswerKeyTable(pages), "table", heads.secTotals, pages);
   if(table.count >= 3 && keyCoverage(table) >= 0.9 &&
      scoreParse(table, heads.statedTotal) >= 95){
     return table;
   }
-  var cols = finishParse(parseAnswerKeyColumns(pages), "columns", heads.secTotals);
+  var cols = finishParse(parseAnswerKeyColumns(pages), "columns", heads.secTotals, pages);
   var best = scoreParse(cols, heads.statedTotal) > scoreParse(table, heads.statedTotal) ? cols : table;
   if(best.count >= 3 && keyCoverage(best) >= 0.9) return best;
   var scanned = scanAnswerTokens(tokenize(answerJoinedText(pages)));
   var scanParsed = finishParse({ key: scanned.key, points: scanned.points,
-    alt: {}, cond: {}, star: {}, pair: {} }, "scan", heads.secTotals);
+    alt: {}, cond: {}, star: {}, pair: {} }, "scan", heads.secTotals, pages);
   if(scoreParse(scanParsed, heads.statedTotal) > scoreParse(best, heads.statedTotal)) best = scanParsed;
   return best;
 }
